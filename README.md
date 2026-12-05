@@ -76,6 +76,21 @@ registry tweaks or its destructive Core profile.
 The profile needs `wimlib-imagex` with FUSE mount support and `hivexregedit`.
 On Debian or Ubuntu, install `wimtools libwin-hivex-perl fuse3 xorriso`.
 
+The TUI's **Remove things [CAREFUL]** action asks for **basic** or **advanced**.
+Basic runs the fixed Win10 AppX and privacy profile above. Advanced skips that
+profile and lets you edit one offline hive with arbitrary key/value operations:
+set `string`, `dword`, `qword`, `binary`, or raw `hex:<type-id>` values, delete
+values, or delete keys. Use paths relative to the selected hive. The advanced
+CLI accepts a `.reg` patch:
+
+```sh
+./winiso-slim build-win10-advanced windows10.iso 1 custom.iso SOFTWARE changes.reg
+```
+
+Accepted hive names: `SOFTWARE`, `SYSTEM`, `DEFAULT`, and `NTUSER` (the
+default-user hive). Advanced edits can break Windows boot, setup, updates, or
+installed apps; keep a source ISO backup and test the result before relying on it.
+
 The source ISO is read-only from this tool's perspective. The output path
 should not be the same as the input path. Temporary WIM files are written under
 `$TMPDIR` (or `/tmp`) and removed after each run. Ensure you have enough free

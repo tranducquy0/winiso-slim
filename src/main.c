@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,7 @@ static void usage(FILE *stream)
         "  winiso-slim list <input.iso>\n"
         "  winiso-slim build <input.iso> <image-index> <output.iso> [WIM-path ...]\n"
         "  winiso-slim build-win10 <input.iso> <image-index> <output.iso>\n"
+        "  winiso-slim build-win10-advanced <input.iso> <image-index> <output.iso> <hive> <patch.reg>\n"
         "  winiso-slim tui\n\n"
         "Exports one Windows edition from sources/install.wim and writes a\n"
         "bootable ISO based on the original image.\n");
@@ -178,7 +180,8 @@ static int run_build(const char *iso, const char *index, const char *output,
     return result == 0 ? 0 : 1;
 }
 
-static int run_build_win10(const char *iso, const char *index, const char *output, int basic_mode)
+static int run_build_win10(const char *iso, const char *index, const char *output, int basic_mode,
+                           const char *advanced_hive, const char *advanced_reg)
 {
     struct stat input_stat, output_stat;
     if (strcmp(iso, output) == 0 ||
@@ -217,7 +220,8 @@ static int run_build_win10(const char *iso, const char *index, const char *outpu
     char *export_image[] = {"wimlib-imagex", "export", (char *)source, (char *)index,
                             slimmed, "--compress=LZX", "--check", NULL};
     int result = run(export_image);
-    if (result == 0 && win10_profile_apply(slimmed, temp, basic_mode) < 0)
+    if (result == 0 && win10_profile_apply(slimmed, temp, basic_mode,
+                                           advanced_hive, advanced_reg) < 0)
         result = -1;
 
     char *rebuild_wim[] = {"xorriso", "-indev", (char *)iso, "-outdev", (char *)output,
@@ -244,6 +248,204 @@ static int read_line(const char *prompt, char *buffer, size_t size)
     if (!fgets(buffer, (int)size, stdin))
         return -1;
     buffer[strcspn(buffer, "\r\n")] = '\0';
+    return 0;
+}
+
+static int safe_reg_path(const char *path)
+{
+    if (!path || !*path || path[0] == '\\' || path[strlen(path) - 1] == '\\')
+        return 0;
+    const char *segment = path;
+    for (const char *p = path;; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch == '\\' || ch == '\0') {
+            size_t len = (size_t)(p - segment);
+            if (len == 0 || (len == 1 && segment[0] == '.') ||
+                (len == 2 && segment[0] == '.' && segment[1] == '.'))
+                return 0;
+            if (ch == '\0')
+                break;
+            segment = p + 1;
+        } else if (ch < 0x20 || strchr("[]", ch)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int reg_escape(FILE *file, const char *value)
+{
+    for (const unsigned char *p = (const unsigned char *)value; *p; p++) {
+        if (*p == '\\' || *p == '"')
+            fputc('\\', file);
+        if (*p < 0x20)
+            return -1;
+        fputc(*p, file);
+    }
+    return ferror(file) ? -1 : 0;
+}
+
+static int write_reg_key(FILE *file, const char *root, const char *key)
+{
+    char full[PATH_MAX];
+    if (snprintf(full, sizeof(full), "%s", root) >= (int)sizeof(full))
+        return -1;
+    const char *part = key;
+    for (const char *p = key;; p++) {
+        if (*p == '\\' || *p == '\0') {
+            size_t used = strlen(full);
+            size_t len = (size_t)(p - part);
+            if (used + len + 2 > sizeof(full))
+                return -1;
+            full[used] = '\\';
+            memcpy(full + used + 1, part, len);
+            full[used + 1 + len] = '\0';
+            fprintf(file, "[%s]\n\n", full);
+            if (*p == '\0')
+                break;
+            part = p + 1;
+        }
+    }
+    return ferror(file) ? -1 : 0;
+}
+
+static int collect_advanced_patch(char *hive, size_t hive_size, char *patch, size_t patch_size)
+{
+    puts("Choose hive: 1 SOFTWARE, 2 SYSTEM, 3 DEFAULT, 4 default-user NTUSER.DAT");
+    char choice[16];
+    if (read_line("hive> ", choice, sizeof(choice)) < 0)
+        return -1;
+    const char *hive_name = NULL, *root = NULL;
+    if (strcmp(choice, "1") == 0) { hive_name = "SOFTWARE"; root = "HKEY_LOCAL_MACHINE\\SOFTWARE"; }
+    if (strcmp(choice, "2") == 0) { hive_name = "SYSTEM"; root = "HKEY_LOCAL_MACHINE\\SYSTEM"; }
+    if (strcmp(choice, "3") == 0) { hive_name = "DEFAULT"; root = "HKEY_USERS\\.DEFAULT"; }
+    if (strcmp(choice, "4") == 0) { hive_name = "NTUSER"; root = "HKEY_CURRENT_USER"; }
+    if (!hive_name) {
+        fprintf(stderr, "winiso-slim: invalid hive selection\n");
+        return -1;
+    }
+    if (snprintf(hive, hive_size, "%s", hive_name) >= (int)hive_size)
+        return -1;
+
+    char template[] = "/tmp/winiso-advanced.XXXXXX";
+    int fd = mkstemp(template);
+    if (fd < 0) {
+        perror("mkstemp registry patch");
+        return -1;
+    }
+    if (snprintf(patch, patch_size, "%s", template) >= (int)patch_size) {
+        close(fd);
+        unlink(template);
+        return -1;
+    }
+    FILE *file = fdopen(fd, "w");
+    if (!file) {
+        perror("fdopen registry patch");
+        close(fd);
+        unlink(template);
+        return -1;
+    }
+    fputs("Windows Registry Editor Version 5.00\n\n", file);
+    puts("Enter key paths relative to the selected hive; blank path finishes.");
+    puts("Actions: set, delete-value, delete-key. Set types: string, dword, qword, binary, hex:<type-id>.");
+    char key[PATH_MAX], action[32], value[PATH_MAX], type[32], data[PATH_MAX];
+    int edits = 0, failed = 0;
+    while (read_line("key> ", key, sizeof(key)) == 0 && key[0]) {
+        if (!safe_reg_path(key)) {
+            fprintf(stderr, "winiso-slim: invalid key path\n");
+            failed = 1;
+            break;
+        }
+        if (read_line("action> ", action, sizeof(action)) < 0) { failed = 1; break; }
+        if (strcmp(action, "delete-key") == 0) {
+            fprintf(file, "[-%s\\%s]\n\n", root, key);
+            edits++;
+            continue;
+        }
+        if (strcmp(action, "set") != 0 && strcmp(action, "delete-value") != 0) {
+            fprintf(stderr, "winiso-slim: action must be set, delete-value, or delete-key\n");
+            failed = 1;
+            break;
+        }
+        if (read_line("value name (blank = default value): ", value, sizeof(value)) < 0) { failed = 1; break; }
+        if (strchr(value, '\n') || strchr(value, '\r')) { failed = 1; break; }
+        if (write_reg_key(file, root, key) < 0) { failed = 1; break; }
+        if (value[0]) {
+            fputc('"', file);
+            if (reg_escape(file, value) < 0) { failed = 1; break; }
+            fputs("\"=", file);
+        } else {
+            fputs("@=", file);
+        }
+        if (strcmp(action, "delete-value") == 0) {
+            fputs("-\n\n", file);
+            edits++;
+            continue;
+        }
+        if (read_line("type> ", type, sizeof(type)) < 0 ||
+            read_line("data> ", data, sizeof(data)) < 0) { failed = 1; break; }
+        if (strcmp(type, "string") == 0) {
+            fputc('"', file);
+            if (reg_escape(file, data) < 0) { failed = 1; break; }
+            fputs("\"", file);
+        } else if (strcmp(type, "dword") == 0) {
+            char *end = NULL;
+            errno = 0;
+            unsigned long v = strtoul(data, &end, 0);
+            if (errno || !*data || *end || v > UINT32_MAX) { failed = 1; break; }
+            fprintf(file, "dword:%08lx", v);
+        } else if (strcmp(type, "qword") == 0) {
+            char *end = NULL;
+            errno = 0;
+            unsigned long long v = strtoull(data, &end, 0);
+            if (errno || !*data || *end) { failed = 1; break; }
+            fprintf(file, "qword:%016llx", v);
+        } else {
+            const char *digits = data;
+            unsigned int type_id = 3;
+            if (strncmp(type, "hex:", 4) == 0) {
+                char *end = NULL;
+                unsigned long parsed = strtoul(type + 4, &end, 10);
+                if (!*(type + 4) || *end || parsed > 0xffff) { failed = 1; break; }
+                type_id = (unsigned int)parsed;
+            } else if (strcmp(type, "binary") != 0) {
+                fprintf(stderr, "winiso-slim: unknown registry type\n");
+                failed = 1;
+                break;
+            }
+            if (!*digits || strlen(digits) % 2 != 0) { failed = 1; break; }
+            if (type_id == 3)
+                fputs("hex:", file);
+            else
+                fprintf(file, "hex(%u):", type_id);
+            for (size_t i = 0; digits[i]; i += 2) {
+                if (!((digits[i] >= '0' && digits[i] <= '9') ||
+                      (digits[i] >= 'a' && digits[i] <= 'f') ||
+                      (digits[i] >= 'A' && digits[i] <= 'F')) ||
+                    !((digits[i + 1] >= '0' && digits[i + 1] <= '9') ||
+                      (digits[i + 1] >= 'a' && digits[i + 1] <= 'f') ||
+                      (digits[i + 1] >= 'A' && digits[i + 1] <= 'F'))) {
+                    failed = 1;
+                    break;
+                }
+                fprintf(file, "%s%c%c", i ? "," : "", digits[i], digits[i + 1]);
+            }
+        }
+        fputs("\n\n", file);
+        edits++;
+        if (failed)
+            break;
+    }
+    if (ferror(file))
+        failed = 1;
+    if (fclose(file) != 0)
+        failed = 1;
+    if (failed || edits == 0) {
+        if (!edits && !failed)
+            fprintf(stderr, "winiso-slim: no advanced registry edits entered\n");
+        unlink(patch);
+        return -1;
+    }
     return 0;
 }
 
@@ -310,11 +512,36 @@ static int tui(void)
                 for (int i = 0; i < count; i++) free(paths[i]);
                 free(paths);
             } else {
+                char mode[32];
+                if (read_line("Mode [basic/advanced]: ", mode, sizeof(mode)) < 0)
+                    return 1;
+                int basic_mode = strcmp(mode, "basic") == 0;
+                if (!basic_mode && strcmp(mode, "advanced") != 0) {
+                    fprintf(stderr, "winiso-slim: mode must be basic or advanced\n");
+                    puts("Press Enter to return to menu.");
+                    (void)getchar();
+                    if (raw_enabled)
+                        (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+                    continue;
+                }
                 if (read_line("Input Windows 10 ISO: ", iso, sizeof(iso)) < 0 ||
                     read_line("Image index: ", index, sizeof(index)) < 0 ||
                     read_line("Output ISO: ", output, sizeof(output)) < 0)
                     return 1;
-                (void)run_build_win10(iso, index, output, 1);
+                if (basic_mode) {
+                    (void)run_build_win10(iso, index, output, 1, NULL, NULL);
+                } else {
+                    char hive[32], patch[PATH_MAX];
+                    if (collect_advanced_patch(hive, sizeof(hive), patch, sizeof(patch)) < 0) {
+                        puts("Press Enter to return to menu.");
+                        (void)getchar();
+                        if (raw_enabled)
+                            (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+                        continue;
+                    }
+                    (void)run_build_win10(iso, index, output, 0, hive, patch);
+                    (void)unlink(patch);
+                }
             }
             puts("\nPress Enter to return to menu.");
             (void)getchar();
@@ -331,7 +558,9 @@ int main(int argc, char **argv)
     if (argc >= 5 && strcmp(argv[1], "build") == 0)
         return run_build(argv[2], argv[3], argv[4], argc - 5, &argv[5]);
     if (argc == 5 && strcmp(argv[1], "build-win10") == 0)
-        return run_build_win10(argv[2], argv[3], argv[4], 1);
+        return run_build_win10(argv[2], argv[3], argv[4], 1, NULL, NULL);
+    if (argc == 7 && strcmp(argv[1], "build-win10-advanced") == 0)
+        return run_build_win10(argv[2], argv[3], argv[4], 0, argv[5], argv[6]);
     if (argc == 2 && strcmp(argv[1], "tui") == 0)
         return tui();
     usage(argc == 1 ? stdout : stderr);

@@ -262,7 +262,8 @@ static int write_basic_registry(const char *software_reg, const char *user_reg)
     return result;
 }
 
-int win10_profile_apply(const char *wim_path, const char *work_dir, int basic_mode)
+int win10_profile_apply(const char *wim_path, const char *work_dir, int basic_mode,
+                        const char *advanced_hive, const char *advanced_reg)
 {
     char mount[PATH_MAX], reg_path[PATH_MAX], software_reg[PATH_MAX], user_reg[PATH_MAX];
     if (join(mount, sizeof(mount), work_dir, "win10-mount") < 0 ||
@@ -288,7 +289,6 @@ int win10_profile_apply(const char *wim_path, const char *work_dir, int basic_mo
     char apps[PATH_MAX];
     if (resolve_dir(mount, win_parts, 1, windows, sizeof(windows)) < 0 ||
         resolve_dir(mount, cfg_parts, 3, config, sizeof(config)) < 0 ||
-        resolve_dir(mount, apps_parts, 2, apps, sizeof(apps)) < 0 ||
         child_file_ci(config, "SOFTWARE", software, sizeof(software)) < 0) {
         fprintf(stderr, "winiso-slim: Windows 10 image is missing required AppX paths\n");
         goto finish;
@@ -299,6 +299,10 @@ int win10_profile_apply(const char *wim_path, const char *work_dir, int basic_mo
         goto finish;
     }
     if (basic_mode) {
+        if (resolve_dir(mount, apps_parts, 2, apps, sizeof(apps)) < 0) {
+            fprintf(stderr, "winiso-slim: WindowsApps directory not found\n");
+            goto finish;
+        }
         const char *users_parts[] = {"Users", "Default"};
         if (resolve_dir(mount, users_parts, 2, default_user, sizeof(default_user)) < 0 ||
             child_file_ci(default_user, "NTUSER.DAT", ntuser, sizeof(ntuser)) < 0 ||
@@ -310,6 +314,7 @@ int win10_profile_apply(const char *wim_path, const char *work_dir, int basic_mo
 
     char **removed = NULL;
     size_t removed_count = 0;
+    if (basic_mode) {
     DIR *dir = opendir(apps);
     if (!dir) {
         perror("opendir WindowsApps");
@@ -366,12 +371,43 @@ int win10_profile_apply(const char *wim_path, const char *work_dir, int basic_mo
     } else {
         puts("No matching provisioned apps found in this image.");
     }
-    if (basic_mode) {
         if (write_basic_registry(software_reg, user_reg) < 0 ||
             merge_registry(software, "HKEY_LOCAL_MACHINE\\SOFTWARE", software_reg) < 0 ||
             merge_registry(ntuser, "HKEY_CURRENT_USER", user_reg) < 0)
             goto cleanup_names;
         puts("Applied Win10 basic privacy and consumer-content tweaks.");
+    }
+    if (advanced_hive && advanced_reg) {
+        const char *prefix = NULL;
+        char hive[PATH_MAX];
+        const char *hive_file = NULL;
+        if (strcasecmp(advanced_hive, "SOFTWARE") == 0) {
+            prefix = "HKEY_LOCAL_MACHINE\\SOFTWARE";
+            hive_file = software;
+        } else if (strcasecmp(advanced_hive, "SYSTEM") == 0) {
+            prefix = "HKEY_LOCAL_MACHINE\\SYSTEM";
+            if (child_file_ci(config, "SYSTEM", hive, sizeof(hive)) == 0)
+                hive_file = hive;
+        } else if (strcasecmp(advanced_hive, "DEFAULT") == 0) {
+            prefix = "HKEY_USERS\\.DEFAULT";
+            if (child_file_ci(config, "DEFAULT", hive, sizeof(hive)) == 0)
+                hive_file = hive;
+        } else if (strcasecmp(advanced_hive, "NTUSER") == 0) {
+            prefix = "HKEY_CURRENT_USER";
+            const char *users_parts[] = {"Users", "Default"};
+            if (resolve_dir(mount, users_parts, 2, default_user, sizeof(default_user)) == 0 &&
+                child_file_ci(default_user, "NTUSER.DAT", hive, sizeof(hive)) == 0)
+                hive_file = hive;
+        }
+        if (!prefix || !hive_file || access(hive_file, R_OK | W_OK) < 0) {
+            fprintf(stderr, "winiso-slim: selected offline registry hive is unavailable\n");
+            goto cleanup_names;
+        }
+        if (merge_registry(hive_file, prefix, advanced_reg) < 0) {
+            fprintf(stderr, "winiso-slim: advanced registry import failed\n");
+            goto cleanup_names;
+        }
+        puts("Applied advanced registry edits.");
     }
     result = 0;
 
