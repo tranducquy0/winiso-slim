@@ -178,7 +178,7 @@ static int run_build(const char *iso, const char *index, const char *output,
     return result == 0 ? 0 : 1;
 }
 
-static int run_build_win10(const char *iso, const char *index, const char *output)
+static int run_build_win10(const char *iso, const char *index, const char *output, int basic_mode)
 {
     struct stat input_stat, output_stat;
     if (strcmp(iso, output) == 0 ||
@@ -217,7 +217,7 @@ static int run_build_win10(const char *iso, const char *index, const char *outpu
     char *export_image[] = {"wimlib-imagex", "export", (char *)source, (char *)index,
                             slimmed, "--compress=LZX", "--check", NULL};
     int result = run(export_image);
-    if (result == 0 && win10_profile_apply(slimmed, temp) < 0)
+    if (result == 0 && win10_profile_apply(slimmed, temp, basic_mode) < 0)
         result = -1;
 
     char *rebuild_wim[] = {"xorriso", "-indev", (char *)iso, "-outdev", (char *)output,
@@ -314,7 +314,7 @@ static int tui(void)
                     read_line("Image index: ", index, sizeof(index)) < 0 ||
                     read_line("Output ISO: ", output, sizeof(output)) < 0)
                     return 1;
-                (void)run_build_win10(iso, index, output);
+                (void)run_build_win10(iso, index, output, 1);
             }
             puts("\nPress Enter to return to menu.");
             (void)getchar();
@@ -331,7 +331,7 @@ int main(int argc, char **argv)
     if (argc >= 5 && strcmp(argv[1], "build") == 0)
         return run_build(argv[2], argv[3], argv[4], argc - 5, &argv[5]);
     if (argc == 5 && strcmp(argv[1], "build-win10") == 0)
-        return run_build_win10(argv[2], argv[3], argv[4]);
+        return run_build_win10(argv[2], argv[3], argv[4], 1);
     if (argc == 2 && strcmp(argv[1], "tui") == 0)
         return tui();
     usage(argc == 1 ? stdout : stderr);

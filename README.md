@@ -63,11 +63,12 @@ Build a Windows 10 ISO with the built-in `win10-lite` AppX profile:
 ./winiso-slim build-win10 windows10.iso 1 windows10-lite.iso
 ```
 
-This profile removes selected consumer AppX packages, their `WindowsApps` and
-`AppRepository` payloads, and deprovisions them in the offline SOFTWARE hive.
-It keeps Defender, Windows Update, WinRE, and WinSxS. The profile is a fixed
-Windows 10 app list; it is not a full NTLite component catalog and has no
-dependency analysis. The implementation is a C port of the regular, serviceable
+The basic profile removes selected consumer AppX packages, their `WindowsApps`
+and `AppRepository` payloads, deprovisions them in the offline SOFTWARE hive,
+and applies privacy/consumer-content defaults to the default-user hive. It also
+disables OneDrive sync through policy. It keeps Defender, Windows Update, WinRE,
+and WinSxS. The profile is a fixed Windows 10 app list; it is not a full NTLite
+component catalog and has no dependency analysis. The implementation is a C port of the regular, serviceable
 AppX-removal workflow in [tiny11-posix](https://github.com/mattmorganpdx/tiny11-posix),
 adapted to Windows 10 package identities; it does not include tiny11's Windows 11
 registry tweaks or its destructive Core profile.

@@ -74,6 +74,25 @@ static int child_dir_ci(const char *parent, const char *name, char *out, size_t 
     return found;
 }
 
+static int child_file_ci(const char *parent, const char *name, char *out, size_t size)
+{
+    DIR *dir = opendir(parent);
+    if (!dir)
+        return -1;
+    struct dirent *entry;
+    int found = -1;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcasecmp(entry->d_name, name) == 0) {
+            struct stat st;
+            if (join(out, size, parent, entry->d_name) == 0 && stat(out, &st) == 0 && S_ISREG(st.st_mode))
+                found = 0;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
 static int resolve_dir(const char *root, const char *const parts[], size_t count,
                        char *out, size_t size)
 {
@@ -179,11 +198,77 @@ static int write_deprovision_reg(const char *reg_path, char **names, size_t coun
     return result;
 }
 
-int win10_profile_apply(const char *wim_path, const char *work_dir)
+static int merge_registry(const char *hive, const char *prefix, const char *reg_path)
 {
-    char mount[PATH_MAX], reg_path[PATH_MAX];
+    char *args[] = {"hivexregedit", "--merge", "--prefix", (char *)prefix,
+                    (char *)hive, (char *)reg_path, NULL};
+    return run(args);
+}
+
+static int write_basic_registry(const char *software_reg, const char *user_reg)
+{
+    FILE *file = fopen(software_reg, "w");
+    if (!file) {
+        perror("fopen basic SOFTWARE patch");
+        return -1;
+    }
+    fputs("Windows Registry Editor Version 5.00\n\n"
+          "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies]\n\n"
+          "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft]\n\n"
+          "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows]\n\n"
+          "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\CloudContent]\n"
+          "\"DisableWindowsConsumerFeatures\"=dword:00000001\n\n"
+          "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\DataCollection]\n"
+          "\"AllowTelemetry\"=dword:00000000\n\n"
+          "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\Microsoft\\Windows\\OneDrive]\n"
+          "\"DisableFileSyncNGSC\"=dword:00000001\n", file);
+    int result = ferror(file) ? -1 : 0;
+    if (fclose(file) != 0)
+        result = -1;
+    if (result < 0)
+        return result;
+
+    file = fopen(user_reg, "w");
+    if (!file) {
+        perror("fopen basic user patch");
+        return -1;
+    }
+    fputs("Windows Registry Editor Version 5.00\n\n"
+          "[HKEY_CURRENT_USER\\Software]\n\n"
+          "[HKEY_CURRENT_USER\\Software\\Microsoft]\n\n"
+          "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows]\n\n"
+          "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion]\n\n"
+          "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\ContentDeliveryManager]\n"
+          "\"ContentDeliveryAllowed\"=dword:00000000\n"
+          "\"PreInstalledAppsEnabled\"=dword:00000000\n"
+          "\"SilentInstalledAppsEnabled\"=dword:00000000\n"
+          "\"SoftLandingEnabled\"=dword:00000000\n"
+          "\"SubscribedContentEnabled\"=dword:00000000\n"
+          "\"SystemPaneSuggestionsEnabled\"=dword:00000000\n\n"
+          "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\AdvertisingInfo]\n"
+          "\"Enabled\"=dword:00000000\n\n"
+          "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Privacy]\n"
+          "\"TailoredExperiencesWithDiagnosticDataEnabled\"=dword:00000000\n\n"
+          "[HKEY_CURRENT_USER\\Software\\Microsoft\\InputPersonalization]\n"
+          "\"RestrictImplicitInkCollection\"=dword:00000001\n"
+          "\"RestrictImplicitTextCollection\"=dword:00000001\n\n"
+          "[HKEY_CURRENT_USER\\Software\\Microsoft\\Speech_OneCore]\n\n"
+          "[HKEY_CURRENT_USER\\Software\\Microsoft\\Speech_OneCore\\Settings]\n\n"
+          "[HKEY_CURRENT_USER\\Software\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy]\n"
+          "\"HasAccepted\"=dword:00000000\n", file);
+    result = ferror(file) ? -1 : 0;
+    if (fclose(file) != 0)
+        result = -1;
+    return result;
+}
+
+int win10_profile_apply(const char *wim_path, const char *work_dir, int basic_mode)
+{
+    char mount[PATH_MAX], reg_path[PATH_MAX], software_reg[PATH_MAX], user_reg[PATH_MAX];
     if (join(mount, sizeof(mount), work_dir, "win10-mount") < 0 ||
-        join(reg_path, sizeof(reg_path), work_dir, "win10-deprovision.reg") < 0) {
+        join(reg_path, sizeof(reg_path), work_dir, "win10-deprovision.reg") < 0 ||
+        join(software_reg, sizeof(software_reg), work_dir, "win10-basic-software.reg") < 0 ||
+        join(user_reg, sizeof(user_reg), work_dir, "win10-basic-user.reg") < 0) {
         fprintf(stderr, "winiso-slim: profile working path too long\n");
         return -1;
     }
@@ -196,21 +281,31 @@ int win10_profile_apply(const char *wim_path, const char *work_dir)
         return -1;
 
     int result = -1;
-    char windows[PATH_MAX], config[PATH_MAX], software[PATH_MAX];
+    char windows[PATH_MAX], config[PATH_MAX], software[PATH_MAX], default_user[PATH_MAX], ntuser[PATH_MAX];
     const char *win_parts[] = {"Windows"};
     const char *cfg_parts[] = {"Windows", "System32", "config"};
     const char *apps_parts[] = {"Program Files", "WindowsApps"};
     char apps[PATH_MAX];
     if (resolve_dir(mount, win_parts, 1, windows, sizeof(windows)) < 0 ||
         resolve_dir(mount, cfg_parts, 3, config, sizeof(config)) < 0 ||
-        resolve_dir(mount, apps_parts, 2, apps, sizeof(apps)) < 0) {
+        resolve_dir(mount, apps_parts, 2, apps, sizeof(apps)) < 0 ||
+        child_file_ci(config, "SOFTWARE", software, sizeof(software)) < 0) {
         fprintf(stderr, "winiso-slim: Windows 10 image is missing required AppX paths\n");
         goto finish;
     }
     /* SOFTWARE is a hive file, not a directory. */
-    if (join(software, sizeof(software), config, "SOFTWARE") < 0 || access(software, R_OK | W_OK) < 0) {
+    if (access(software, R_OK | W_OK) < 0) {
         fprintf(stderr, "winiso-slim: Windows SOFTWARE registry hive not found/readable\n");
         goto finish;
+    }
+    if (basic_mode) {
+        const char *users_parts[] = {"Users", "Default"};
+        if (resolve_dir(mount, users_parts, 2, default_user, sizeof(default_user)) < 0 ||
+            child_file_ci(default_user, "NTUSER.DAT", ntuser, sizeof(ntuser)) < 0 ||
+            access(ntuser, R_OK | W_OK) < 0) {
+            fprintf(stderr, "winiso-slim: default-user NTUSER.DAT hive not found/readable\n");
+            goto finish;
+        }
     }
 
     char **removed = NULL;
@@ -266,12 +361,17 @@ int win10_profile_apply(const char *wim_path, const char *work_dir)
     if (removed_count > 0) {
         if (write_deprovision_reg(reg_path, removed, removed_count) < 0)
             goto cleanup_names;
-        char *reg_args[] = {"hivexregedit", "--merge", "--prefix",
-                            "HKEY_LOCAL_MACHINE\\SOFTWARE", software, reg_path, NULL};
-        if (run(reg_args) < 0)
+        if (merge_registry(software, "HKEY_LOCAL_MACHINE\\SOFTWARE", reg_path) < 0)
             goto cleanup_names;
     } else {
         puts("No matching provisioned apps found in this image.");
+    }
+    if (basic_mode) {
+        if (write_basic_registry(software_reg, user_reg) < 0 ||
+            merge_registry(software, "HKEY_LOCAL_MACHINE\\SOFTWARE", software_reg) < 0 ||
+            merge_registry(ntuser, "HKEY_CURRENT_USER", user_reg) < 0)
+            goto cleanup_names;
+        puts("Applied Win10 basic privacy and consumer-content tweaks.");
     }
     result = 0;
 
@@ -290,6 +390,8 @@ finish:
         }
     }
     (void)unlink(reg_path);
+    (void)unlink(software_reg);
+    (void)unlink(user_reg);
     (void)rmdir(mount);
     return result;
 }
