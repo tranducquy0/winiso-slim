@@ -4,14 +4,17 @@ Small Linux CLI for reducing a Windows installation ISO to one edition. It uses
 `wimlib-imagex` to export a single image from `sources/install.wim`, then asks
 `xorriso` to replace that file while replaying the original boot settings.
 
-This keeps the ISO boot layout and setup files from the source image. It does
-not remove individual Windows components or service the Windows image.
+This keeps the ISO boot layout and setup files from the source image. It can
+also delete caller-selected files or directory trees inside the exported WIM
+image. This is path-based removal, not Windows component servicing; deleting
+system paths can make Windows setup or the installed OS unusable.
 
 ## Requirements
 
 - C compiler and `make`
 - `xorriso`
 - `wimlib` (`wimlib-imagex` command line tools)
+- `hivexregedit` and FUSE for the Windows 10 app-removal profile
 
 `ntfs-3g` is intentionally not a dependency: standard Windows installation
 ISOs store their files in ISO9660/UDF and the Windows image in WIM format. NTFS
@@ -38,6 +41,40 @@ Export the desired image index and create a new ISO:
 ./winiso-slim build windows.iso 1 windows-single-edition.iso
 ```
 
+Remove specific WIM paths while building (quote paths containing spaces):
+
+```sh
+./winiso-slim build windows.iso 1 windows-custom.iso \
+  '/Windows/SomeOptionalFolder' '/Program Files/Example App'
+```
+
+Start the interactive terminal menu:
+
+```sh
+./winiso-slim tui
+```
+
+The TUI supports arrow keys or `j`/`k`, then Enter. It asks for the ISO,
+image index, output path, and zero or more WIM paths to delete.
+
+Build a Windows 10 ISO with the built-in `win10-lite` AppX profile:
+
+```sh
+./winiso-slim build-win10 windows10.iso 1 windows10-lite.iso
+```
+
+This profile removes selected consumer AppX packages, their `WindowsApps` and
+`AppRepository` payloads, and deprovisions them in the offline SOFTWARE hive.
+It keeps Defender, Windows Update, WinRE, and WinSxS. The profile is a fixed
+Windows 10 app list; it is not a full NTLite component catalog and has no
+dependency analysis. The implementation is a C port of the regular, serviceable
+AppX-removal workflow in [tiny11-posix](https://github.com/mattmorganpdx/tiny11-posix),
+adapted to Windows 10 package identities; it does not include tiny11's Windows 11
+registry tweaks or its destructive Core profile.
+
+The profile needs `wimlib-imagex` with FUSE mount support and `hivexregedit`.
+On Debian or Ubuntu, install `wimtools libwin-hivex-perl fuse3 xorriso`.
+
 The source ISO is read-only from this tool's perspective. The output path
 should not be the same as the input path. Temporary WIM files are written under
 `$TMPDIR` (or `/tmp`) and removed after each run. Ensure you have enough free
@@ -46,7 +83,12 @@ space for the extracted and exported WIMs.
 ## Current limits
 
 - Expects `sources/install.wim`; ISOs containing only `install.esd` are not
-  supported yet.
+  supported by the basic `build` command.
+- `build-win10` accepts `install.wim` or `install.esd` and emits an `install.wim`
+  containing the selected edition. Keep at least two WIMs' worth of free space
+  under `$TMPDIR` while it builds.
 - Requires an xorriso version that supports boot image replay.
 - Keeps the original ISO's setup files and boot configuration. It does not
   promise compatibility with every customized/vendor ISO layout.
+- Component removal is limited to explicit WIM paths. It does not understand
+  Windows package manifests or dependency relationships.
