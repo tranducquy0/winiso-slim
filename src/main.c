@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <limits.h>
 #include <stdint.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,6 +57,22 @@ static int run(char *const argv[])
         return -1;
     }
     return 0;
+}
+
+static struct termios tui_original_termios;
+static int tui_terminal_saved;
+static volatile sig_atomic_t tui_interrupt_pending;
+
+static void restore_tui_terminal(void)
+{
+    if (tui_terminal_saved)
+        (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &tui_original_termios);
+}
+
+static void tui_sigint_handler(int signal_number)
+{
+    (void)signal_number;
+    tui_interrupt_pending = 1;
 }
 
 static int make_temp_dir(char *template, size_t size)
@@ -334,7 +351,8 @@ static int rebuild_udf_iso(const char *iso, const char *output, const char *slim
     char *rebuild[] = {"mkisofs", "-o", (char *)output, "-udf", "-iso-level", "3",
                        "-J", "-joliet-long", "-V", "WINISO_SLIM",
                        "-b", "boot/etfsboot.com", "-no-emul-boot", "-boot-load-size", "8",
-                       "-eltorito-alt-boot", "-e", "efi/microsoft/boot/efisys.bin",
+                       "-eltorito-alt-boot", "-eltorito-platform", "efi",
+                       "-eltorito-boot", "efi/microsoft/boot/efisys.bin",
                        "-no-emul-boot", tree, NULL};
     int result = run(rebuild);
     (void)bundle_stage_cleanup(tree);
@@ -794,11 +812,26 @@ static int collect_advanced_patch(char *hive, size_t hive_size, char *patch, siz
 
 static int tui(void)
 {
+#define TUI_INPUT_FAILURE() do { if (tui_interrupt_pending) goto cancelled_input; return 1; } while (0)
     int selected = 0;
     const char *items[] = {"List Windows editions", "Build ISO / remove WIM paths",
                            "Remove things [CAREFUL]", "Add drivers / software", "Quit"};
+    const int item_count = (int)(sizeof(items) / sizeof(items[0]));
     struct termios original, raw;
     int raw_enabled = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &original) == 0;
+    if (raw_enabled) {
+        tui_original_termios = original;
+        tui_terminal_saved = 1;
+        (void)atexit(restore_tui_terminal);
+    }
+    struct sigaction interrupt_action;
+    memset(&interrupt_action, 0, sizeof(interrupt_action));
+    interrupt_action.sa_handler = tui_sigint_handler;
+    sigemptyset(&interrupt_action.sa_mask);
+    if (sigaction(SIGINT, &interrupt_action, NULL) < 0) {
+        perror("sigaction");
+        return 1;
+    }
     if (raw_enabled) {
         raw = original;
         raw.c_lflag &= (tcflag_t)~(ICANON | ECHO);
@@ -813,18 +846,30 @@ static int tui(void)
             printf("%s %s\n", i == selected ? ">" : " ", items[i]);
         fflush(stdout);
         int key = getchar();
+        if (tui_interrupt_pending) {
+            tui_interrupt_pending = 0;
+            clearerr(stdin);
+            printf("\nCancelled; returning to menu.\n");
+            continue;
+        }
+        if (key == EOF) {
+            restore_tui_terminal();
+            return 1;
+        }
         if (key == 27) {
             int bracket = getchar();
             int arrow = bracket == '[' ? getchar() : EOF;
-            if (arrow == 'B') selected = (selected + 1) % 3;
-            if (arrow == 'A') selected = (selected + 2) % 3;
+            if (arrow == 'B') selected = (selected + 1) % item_count;
+            if (arrow == 'A') selected = (selected + item_count - 1) % item_count;
         }
-        if (key == 'q' || key == 'Q')
-            selected = 2;
+        if (key == 'q' || key == 'Q') {
+            restore_tui_terminal();
+            return 0;
+        }
         else if (key == 'j' || key == 'J' || key == 'B')
-            selected = (selected + 1) % 5;
+            selected = (selected + 1) % item_count;
         else if (key == 'k' || key == 'K' || key == 'A')
-            selected = (selected + 4) % 5;
+            selected = (selected + item_count - 1) % item_count;
         else if (key == '\n' || key == '\r') {
             if (raw_enabled)
                 (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
@@ -838,7 +883,7 @@ static int tui(void)
                 if (read_line("Input ISO: ", iso, sizeof(iso)) < 0 ||
                     read_line("Image index: ", index, sizeof(index)) < 0 ||
                     read_line("Output ISO: ", output, sizeof(output)) < 0)
-                    return 1;
+                    TUI_INPUT_FAILURE();
                 puts("Enter image paths to remove (example: /Windows/example). Empty line finishes.");
                 char **paths = NULL;
                 int count = 0;
@@ -851,18 +896,25 @@ static int tui(void)
                     if (!paths[count]) { perror("strdup"); break; }
                     count++;
                 }
+                if (tui_interrupt_pending) {
+                    for (int i = 0; i < count; i++) free(paths[i]);
+                    free(paths);
+                    goto cancelled_input;
+                }
                 (void)run_build(iso, index, output, count, paths);
                 for (int i = 0; i < count; i++) free(paths[i]);
                 free(paths);
             } else if (selected == 2) {
                 char mode[32];
                 if (read_line("Mode [basic/advanced]: ", mode, sizeof(mode)) < 0)
-                    return 1;
+                    TUI_INPUT_FAILURE();
                 int basic_mode = strcmp(mode, "basic") == 0;
                 if (!basic_mode && strcmp(mode, "advanced") != 0) {
                     fprintf(stderr, "winiso-slim: mode must be basic or advanced\n");
                     puts("Press Enter to return to menu.");
                     (void)getchar();
+                    if (tui_interrupt_pending)
+                        goto cancelled_input;
                     if (raw_enabled)
                         (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
                     continue;
@@ -870,14 +922,18 @@ static int tui(void)
                 if (read_line("Input Windows 10 ISO: ", iso, sizeof(iso)) < 0 ||
                     read_line("Image index: ", index, sizeof(index)) < 0 ||
                     read_line("Output ISO: ", output, sizeof(output)) < 0)
-                    return 1;
+                    TUI_INPUT_FAILURE();
                 if (basic_mode) {
                     (void)run_build_win10(iso, index, output, 1, NULL, NULL, NULL, NULL, NULL);
                 } else {
                     char hive[32], patch[PATH_MAX];
                     if (collect_advanced_patch(hive, sizeof(hive), patch, sizeof(patch)) < 0) {
+                        if (tui_interrupt_pending)
+                            goto cancelled_input;
                         puts("Press Enter to return to menu.");
                         (void)getchar();
+                        if (tui_interrupt_pending)
+                            goto cancelled_input;
                         if (raw_enabled)
                             (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
                         continue;
@@ -892,10 +948,10 @@ static int tui(void)
                     read_line("Output ISO: ", output, sizeof(output)) < 0 ||
                     read_line("Driver directory (blank to skip): ", drivers, sizeof(drivers)) < 0 ||
                     read_line("Software directory (blank to skip): ", software, sizeof(software)) < 0)
-                    return 1;
+                    TUI_INPUT_FAILURE();
                 if (software[0] && read_line("Installer list (filename<TAB>silent args): ",
                                              install_list, sizeof(install_list)) < 0)
-                    return 1;
+                    TUI_INPUT_FAILURE();
                 if (!drivers[0] && !software[0]) {
                     fprintf(stderr, "winiso-slim: choose a driver or software directory\n");
                 } else {
@@ -905,12 +961,25 @@ static int tui(void)
                                           software[0] ? install_list : NULL);
                 }
             }
+            if (tui_interrupt_pending)
+                goto cancelled_input;
             puts("\nPress Enter to return to menu.");
             (void)getchar();
+            if (tui_interrupt_pending)
+                goto cancelled_input;
             if (raw_enabled)
                 (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
         }
+        continue;
+
+cancelled_input:
+        tui_interrupt_pending = 0;
+        clearerr(stdin);
+        if (raw_enabled)
+            (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
+        puts("\nCancelled; returning to menu.");
     }
+#undef TUI_INPUT_FAILURE
 }
 
 int main(int argc, char **argv)
