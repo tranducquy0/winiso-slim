@@ -76,8 +76,25 @@ registry tweaks or its destructive Core profile.
 
 The profile needs `wimlib-imagex` with FUSE mount support and `hivexregedit`.
 On Debian or Ubuntu, install `wimtools libwin-hivex-perl fuse3 xorriso`.
-Install `libudfread-dev` and `genisoimage` to enable UDF-aware listing and
+Install a UDF reader library and `mkisofs` to enable UDF-aware listing and
 rebuilding, including the Windows 10 profile and bundle actions.
+
+On Void Linux, install the ISO writer and build tools:
+
+```sh
+sudo xbps-install -S cdrtools base-devel meson ninja pkg-config
+```
+
+Void currently has no `libudfread` package in its main repositories. Build it
+from VideoLAN's source, then build this project with its pkg-config file visible:
+
+```sh
+git clone https://code.videolan.org/videolan/libudfread.git /tmp/libudfread-src
+meson setup /tmp/libudfread-src/build /tmp/libudfread-src --prefix=/usr/local
+ninja -C /tmp/libudfread-src/build
+sudo ninja -C /tmp/libudfread-src/build install
+PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig make clean all
+```
 
 Stage a driver folder onto Windows 10 installation media:
 
@@ -133,7 +150,7 @@ the extracted/exported WIMs.
 
 - `build`, `list`, and `build-win10` accept `sources/install.wim` or
   `sources/install.esd`; rebuilt images contain `sources/install.wim`.
-- UDF-only media requires `libudfread-dev` and `genisoimage`. All build modes
+- UDF-only media requires `libudfread` and `mkisofs`. All build modes
   extract the UDF tree and write a new UDF/ISO9660 hybrid using the standard
   Windows BIOS and EFI boot images. It requires `boot/etfsboot.com` and
   `efi/microsoft/boot/efisys.bin` in the source tree; it does not preserve the

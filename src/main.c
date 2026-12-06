@@ -292,7 +292,7 @@ static int rebuild_udf_iso(const char *iso, const char *output, const char *slim
         return -1;
     }
 
-    char *rebuild[] = {"genisoimage", "-o", (char *)output, "-udf", "-iso-level", "3",
+    char *rebuild[] = {"mkisofs", "-o", (char *)output, "-udf", "-iso-level", "3",
                        "-allow-limited-size", "-J", "-joliet-long", "-V", "WINISO_SLIM",
                        "-b", "boot/etfsboot.com", "-no-emul-boot", "-boot-load-size", "8",
                        "-eltorito-alt-boot", "-e", "efi/microsoft/boot/efisys.bin",
