@@ -13,6 +13,7 @@
 
 #include "win10_profile.h"
 #include "bundle.h"
+#include "udf_image.h"
 
 static void usage(FILE *stream)
 {
@@ -125,7 +126,17 @@ static int run_list(const char *iso)
         return 1;
     }
     const char *source = NULL;
-    int result = extract_install_image(iso, extracted, extracted_esd, &source);
+    int result = -1;
+    if (udf_image_available()) {
+        if (udf_image_extract_file(iso, "/sources/install.wim", extracted) == 0)
+            source = extracted;
+        else if (udf_image_extract_file(iso, "/sources/install.esd", extracted_esd) == 0)
+            source = extracted_esd;
+    }
+    if (!source)
+        result = extract_install_image(iso, extracted, extracted_esd, &source);
+    else
+        result = 0;
     if (result == 0) {
         char *info[] = {"wimlib-imagex", "info", (char *)source, NULL};
         result = run(info);

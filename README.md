@@ -14,6 +14,7 @@ system paths can make Windows setup or the installed OS unusable.
 - C compiler and `make`
 - `xorriso`
 - `wimlib` (`wimlib-imagex` command line tools)
+- Optional `libudfread` development files to inspect UDF-only media
 - `hivexregedit` and FUSE for the Windows 10 app-removal profile
 
 `ntfs-3g` is intentionally not a dependency: standard Windows installation
@@ -75,6 +76,7 @@ registry tweaks or its destructive Core profile.
 
 The profile needs `wimlib-imagex` with FUSE mount support and `hivexregedit`.
 On Debian or Ubuntu, install `wimtools libwin-hivex-perl fuse3 xorriso`.
+Install `libudfread-dev` to enable UDF-aware image listing.
 
 Stage a driver folder onto Windows 10 installation media:
 
@@ -129,9 +131,8 @@ space for the extracted and exported WIMs.
 
 - `build`, `list`, and `build-win10` accept `sources/install.wim` or
   `sources/install.esd`; rebuilt images contain `sources/install.wim`.
-- Windows media whose payload exists only in the UDF filesystem are not
-  supported by xorriso's ISO9660-based extraction path. Such images may expose
-  only `README.TXT` in the tree xorriso can read.
+- `list` can read UDF-only Windows media when built with `libudfread`. Building
+  a modified ISO from UDF-only media is not supported yet.
 - `build-win10` accepts `install.wim` or `install.esd` and emits an `install.wim`
   containing the selected edition. Keep at least two WIMs' worth of free space
   under `$TMPDIR` while it builds.
