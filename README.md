@@ -76,8 +76,8 @@ registry tweaks or its destructive Core profile.
 
 The profile needs `wimlib-imagex` with FUSE mount support and `hivexregedit`.
 On Debian or Ubuntu, install `wimtools libwin-hivex-perl fuse3 xorriso`.
-Install `libudfread-dev` and `genisoimage` to enable UDF-aware image listing
-and rebuilding.
+Install `libudfread-dev` and `genisoimage` to enable UDF-aware listing and
+rebuilding, including the Windows 10 profile and bundle actions.
 
 Stage a driver folder onto Windows 10 installation media:
 
@@ -125,15 +125,16 @@ installed apps; keep a source ISO backup and test the result before relying on i
 
 The source ISO is read-only from this tool's perspective. The output path
 should not be the same as the input path. Temporary WIM files are written under
-`$TMPDIR` (or `/tmp`) and removed after each run. Ensure you have enough free
-space for the extracted and exported WIMs.
+`$TMPDIR` (or `/tmp`) and removed after each run. UDF builds also stage a full
+copy of the source filesystem there. Ensure enough free space for that tree and
+the extracted/exported WIMs.
 
 ## Current limits
 
 - `build`, `list`, and `build-win10` accept `sources/install.wim` or
   `sources/install.esd`; rebuilt images contain `sources/install.wim`.
-- UDF-only media requires `libudfread-dev` and `genisoimage`. The UDF rebuild
-  extracts the filesystem and writes a new UDF/ISO9660 hybrid using the usual
+- UDF-only media requires `libudfread-dev` and `genisoimage`. All build modes
+  extract the UDF tree and write a new UDF/ISO9660 hybrid using the standard
   Windows BIOS and EFI boot images. It requires `boot/etfsboot.com` and
   `efi/microsoft/boot/efisys.bin` in the source tree; it does not preserve the
   original volume identifier or custom El Torito layout.

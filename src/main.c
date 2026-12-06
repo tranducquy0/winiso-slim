@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <ctype.h>
+#include <dirent.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -105,7 +106,7 @@ static int extract_install_image(const char *iso, const char *wim_path,
             "winiso-slim: install.wim/esd is not visible in xorriso's ISO9660 tree.\n"
             "This ISO may store its Windows payload in a UDF-only tree (often the ISO9660 view\n"
             "contains only README.TXT); xorriso cannot read that tree. Use media with an\n"
-            "ISO9660-visible payload or extract/rebuild the UDF image with UDF-aware tools.\n");
+            "ISO9660-visible payload or install libudfread-dev and genisoimage for UDF support.\n");
     return -1;
 }
 
@@ -185,13 +186,55 @@ static int copy_local_file(const char *source, const char *destination)
     }
     if (ferror(input))
         result = -1;
-    if (fclose(input) != 0 || fclose(output) != 0)
+    if (fclose(input) != 0)
+        result = -1;
+    if (fclose(output) != 0)
+        result = -1;
+    return result;
+}
+
+static int copy_local_tree(const char *source, const char *destination)
+{
+    struct stat st;
+    if (lstat(source, &st) < 0 || S_ISLNK(st.st_mode))
+        return -1;
+    if (S_ISREG(st.st_mode))
+        return copy_local_file(source, destination);
+    if (!S_ISDIR(st.st_mode)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (mkdir(destination, 0755) < 0 && errno != EEXIST)
+        return -1;
+    if (stat(destination, &st) < 0 || !S_ISDIR(st.st_mode)) {
+        errno = ENOTDIR;
+        return -1;
+    }
+    DIR *dir = opendir(source);
+    if (!dir)
+        return -1;
+    int result = 0;
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+            continue;
+        char from[PATH_MAX], to[PATH_MAX];
+        int from_len = snprintf(from, sizeof(from), "%s/%s", source, entry->d_name);
+        int to_len = snprintf(to, sizeof(to), "%s/%s", destination, entry->d_name);
+        if (from_len < 0 || from_len >= (int)sizeof(from) ||
+            to_len < 0 || to_len >= (int)sizeof(to) || copy_local_tree(from, to) < 0) {
+            result = -1;
+            break;
+        }
+    }
+    if (closedir(dir) < 0)
         result = -1;
     return result;
 }
 
 static int rebuild_udf_iso(const char *iso, const char *output, const char *slimmed,
-                           const char *temp, int is_esd)
+                           const char *temp, int is_esd, const char *driver_stage,
+                           const char *oem_stage)
 {
     char tree[PATH_MAX], wim_in_tree[PATH_MAX], esd_in_tree[PATH_MAX];
     char bios_boot[PATH_MAX], efi_boot[PATH_MAX];
@@ -222,6 +265,24 @@ static int rebuild_udf_iso(const char *iso, const char *output, const char *slim
         perror("winiso-slim: cannot stage slimmed install.wim");
         (void)bundle_stage_cleanup(tree);
         return -1;
+    }
+    if (driver_stage) {
+        char target[PATH_MAX];
+        if (snprintf(target, sizeof(target), "%s/$WinPEDriver$", tree) >= (int)sizeof(target) ||
+            copy_local_tree(driver_stage, target) < 0) {
+            perror("winiso-slim: cannot stage UDF driver bundle");
+            (void)bundle_stage_cleanup(tree);
+            return -1;
+        }
+    }
+    if (oem_stage) {
+        char target[PATH_MAX];
+        if (snprintf(target, sizeof(target), "%s/sources/$OEM$", tree) >= (int)sizeof(target) ||
+            copy_local_tree(oem_stage, target) < 0) {
+            perror("winiso-slim: cannot stage UDF software bundle");
+            (void)bundle_stage_cleanup(tree);
+            return -1;
+        }
     }
     if (access(bios_boot, R_OK) < 0 || access(efi_boot, R_OK) < 0) {
         fprintf(stderr,
@@ -307,7 +368,7 @@ static int run_build(const char *iso, const char *index, const char *output,
         free(command);
     }
     if (result == 0 && is_udf)
-        result = rebuild_udf_iso(iso, output, slimmed, temp, is_esd);
+        result = rebuild_udf_iso(iso, output, slimmed, temp, is_esd, NULL, NULL);
     char *rebuild[20];
     size_t arg = 0;
     rebuild[arg++] = "xorriso";
@@ -366,21 +427,37 @@ static int run_build_win10(const char *iso, const char *index, const char *outpu
         return 1;
     }
 
-    char *extract_wim[] = {"xorriso", "-osirrox", "on", "-indev", (char *)iso,
-                           "-extract", "/sources/install.wim", source_wim, NULL};
-    char *extract_esd[] = {"xorriso", "-osirrox", "on", "-indev", (char *)iso,
-                           "-extract", "/sources/install.esd", source_esd, NULL};
-    int is_esd = 0;
-    if (run(extract_wim) < 0) {
-        (void)unlink(source_wim);
-        if (run(extract_esd) < 0) {
-            fprintf(stderr, "winiso-slim: ISO must contain sources/install.wim or install.esd\n");
-            remove_temp(temp, source_esd);
-            return 1;
+    const char *source = NULL;
+    int is_esd = 0, is_udf = 0;
+    if (udf_image_available()) {
+        if (udf_image_extract_file(iso, "/sources/install.wim", source_wim) == 0) {
+            source = source_wim;
+        } else if (udf_image_extract_file(iso, "/sources/install.esd", source_esd) == 0) {
+            source = source_esd;
+            is_esd = 1;
         }
-        is_esd = 1;
+        is_udf = source != NULL;
     }
-    const char *source = is_esd ? source_esd : source_wim;
+    if (!source) {
+        char *extract_wim[] = {"xorriso", "-osirrox", "on", "-indev", (char *)iso,
+                               "-extract", "/sources/install.wim", source_wim, NULL};
+        char *extract_esd[] = {"xorriso", "-osirrox", "on", "-indev", (char *)iso,
+                               "-extract", "/sources/install.esd", source_esd, NULL};
+        if (run(extract_wim) == 0) {
+            source = source_wim;
+        } else {
+            (void)unlink(source_wim);
+            if (run(extract_esd) == 0) {
+                source = source_esd;
+                is_esd = 1;
+            }
+        }
+    }
+    if (!source) {
+        fprintf(stderr, "winiso-slim: install.wim/esd was not found in the ISO\n");
+        remove_temp(temp, source_esd);
+        return 1;
+    }
     char *export_image[] = {"wimlib-imagex", "export", (char *)source, (char *)index,
                             slimmed, "--compress=LZX", "--check", NULL};
     int result = run(export_image);
@@ -435,7 +512,11 @@ static int run_build_win10(const char *iso, const char *index, const char *outpu
     rebuild[arg++] = "replay";
     rebuild[arg++] = "-commit";
     rebuild[arg] = NULL;
-    if (result == 0)
+    if (result == 0 && is_udf)
+        result = rebuild_udf_iso(iso, output, slimmed, temp, is_esd,
+                                 driver_dir ? driver_stage : NULL,
+                                 software_dir ? oem_stage : NULL);
+    else if (result == 0)
         result = run(rebuild);
 
     (void)unlink(source_wim);
