@@ -164,6 +164,83 @@ static int valid_wim_path(const char *path)
     return 1;
 }
 
+static int copy_local_file(const char *source, const char *destination)
+{
+    FILE *input = fopen(source, "rb");
+    if (!input)
+        return -1;
+    FILE *output = fopen(destination, "wb");
+    if (!output) {
+        fclose(input);
+        return -1;
+    }
+    char buffer[1024 * 1024];
+    int result = 0;
+    size_t count;
+    while ((count = fread(buffer, 1, sizeof(buffer), input)) > 0) {
+        if (fwrite(buffer, 1, count, output) != count) {
+            result = -1;
+            break;
+        }
+    }
+    if (ferror(input))
+        result = -1;
+    if (fclose(input) != 0 || fclose(output) != 0)
+        result = -1;
+    return result;
+}
+
+static int rebuild_udf_iso(const char *iso, const char *output, const char *slimmed,
+                           const char *temp, int is_esd)
+{
+    char tree[PATH_MAX], wim_in_tree[PATH_MAX], esd_in_tree[PATH_MAX];
+    char bios_boot[PATH_MAX], efi_boot[PATH_MAX];
+    if (snprintf(tree, sizeof(tree), "%s/udf-tree", temp) >= (int)sizeof(tree) ||
+        snprintf(wim_in_tree, sizeof(wim_in_tree), "%s/sources/install.wim", tree) >= (int)sizeof(wim_in_tree) ||
+        snprintf(esd_in_tree, sizeof(esd_in_tree), "%s/sources/install.esd", tree) >= (int)sizeof(esd_in_tree) ||
+        snprintf(bios_boot, sizeof(bios_boot), "%s/boot/etfsboot.com", tree) >= (int)sizeof(bios_boot) ||
+        snprintf(efi_boot, sizeof(efi_boot), "%s/efi/microsoft/boot/efisys.bin", tree) >= (int)sizeof(efi_boot)) {
+        fprintf(stderr, "winiso-slim: UDF staging path too long\n");
+        return -1;
+    }
+    if (udf_image_extract_tree(iso, tree) < 0) {
+        perror("winiso-slim: cannot extract UDF tree");
+        (void)bundle_stage_cleanup(tree);
+        return -1;
+    }
+    if (is_esd && unlink(esd_in_tree) < 0) {
+        perror("winiso-slim: cannot replace install.esd in UDF tree");
+        (void)bundle_stage_cleanup(tree);
+        return -1;
+    }
+    if (!is_esd && unlink(wim_in_tree) < 0) {
+        perror("winiso-slim: cannot replace install.wim in UDF tree");
+        (void)bundle_stage_cleanup(tree);
+        return -1;
+    }
+    if (copy_local_file(slimmed, wim_in_tree) < 0) {
+        perror("winiso-slim: cannot stage slimmed install.wim");
+        (void)bundle_stage_cleanup(tree);
+        return -1;
+    }
+    if (access(bios_boot, R_OK) < 0 || access(efi_boot, R_OK) < 0) {
+        fprintf(stderr,
+                "winiso-slim: UDF rebuild needs boot/etfsboot.com and "
+                "efi/microsoft/boot/efisys.bin for BIOS and UEFI boot\n");
+        (void)bundle_stage_cleanup(tree);
+        return -1;
+    }
+
+    char *rebuild[] = {"genisoimage", "-o", (char *)output, "-udf", "-iso-level", "3",
+                       "-allow-limited-size", "-J", "-joliet-long", "-V", "WINISO_SLIM",
+                       "-b", "boot/etfsboot.com", "-no-emul-boot", "-boot-load-size", "8",
+                       "-eltorito-alt-boot", "-e", "efi/microsoft/boot/efisys.bin",
+                       "-no-emul-boot", tree, NULL};
+    int result = run(rebuild);
+    (void)bundle_stage_cleanup(tree);
+    return result;
+}
+
 static int run_build(const char *iso, const char *index, const char *output,
                      int path_count, char **paths)
 {
@@ -195,10 +272,23 @@ static int run_build(const char *iso, const char *index, const char *output,
     }
 
     const char *input_image = NULL;
-    int is_esd = 0;
-    int result = extract_install_image(iso, source, source_esd, &input_image);
+    int is_esd = 0, is_udf = 0;
+    int result = -1;
+    if (udf_image_available()) {
+        if (udf_image_extract_file(iso, "/sources/install.wim", source) == 0) {
+            input_image = source;
+        } else if (udf_image_extract_file(iso, "/sources/install.esd", source_esd) == 0) {
+            input_image = source_esd;
+            is_esd = 1;
+        }
+        is_udf = input_image != NULL;
+    }
+    if (!input_image)
+        result = extract_install_image(iso, source, source_esd, &input_image);
+    else
+        result = 0;
     if (result == 0)
-        is_esd = strcmp(input_image, source_esd) == 0;
+        is_esd = is_esd || strcmp(input_image, source_esd) == 0;
     char *export_image[] = {"wimlib-imagex", "export", (char *)input_image, (char *)index,
                             slimmed, "--compress=LZX", "--check", NULL};
     if (result == 0)
@@ -216,6 +306,8 @@ static int run_build(const char *iso, const char *index, const char *output,
         result = run(update);
         free(command);
     }
+    if (result == 0 && is_udf)
+        result = rebuild_udf_iso(iso, output, slimmed, temp, is_esd);
     char *rebuild[20];
     size_t arg = 0;
     rebuild[arg++] = "xorriso";
@@ -239,7 +331,7 @@ static int run_build(const char *iso, const char *index, const char *output,
     rebuild[arg++] = "replay";
     rebuild[arg++] = "-commit";
     rebuild[arg] = NULL;
-    if (result == 0)
+    if (result == 0 && !is_udf)
         result = run(rebuild);
 
     remove_temp(temp, source);

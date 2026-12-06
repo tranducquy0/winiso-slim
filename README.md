@@ -76,7 +76,8 @@ registry tweaks or its destructive Core profile.
 
 The profile needs `wimlib-imagex` with FUSE mount support and `hivexregedit`.
 On Debian or Ubuntu, install `wimtools libwin-hivex-perl fuse3 xorriso`.
-Install `libudfread-dev` to enable UDF-aware image listing.
+Install `libudfread-dev` and `genisoimage` to enable UDF-aware image listing
+and rebuilding.
 
 Stage a driver folder onto Windows 10 installation media:
 
@@ -131,8 +132,11 @@ space for the extracted and exported WIMs.
 
 - `build`, `list`, and `build-win10` accept `sources/install.wim` or
   `sources/install.esd`; rebuilt images contain `sources/install.wim`.
-- `list` can read UDF-only Windows media when built with `libudfread`. Building
-  a modified ISO from UDF-only media is not supported yet.
+- UDF-only media requires `libudfread-dev` and `genisoimage`. The UDF rebuild
+  extracts the filesystem and writes a new UDF/ISO9660 hybrid using the usual
+  Windows BIOS and EFI boot images. It requires `boot/etfsboot.com` and
+  `efi/microsoft/boot/efisys.bin` in the source tree; it does not preserve the
+  original volume identifier or custom El Torito layout.
 - `build-win10` accepts `install.wim` or `install.esd` and emits an `install.wim`
   containing the selected edition. Keep at least two WIMs' worth of free space
   under `$TMPDIR` while it builds.
