@@ -96,6 +96,10 @@ sudo ninja -C /tmp/libudfread-src/build install
 PKG_CONFIG_PATH=/usr/local/lib/pkgconfig:/usr/local/lib64/pkgconfig make clean all
 ```
 
+When `libudfread.a` is installed, the Makefile links it statically so the
+resulting binary does not need `/usr/local/lib` added to Void's runtime loader
+path.
+
 Stage a driver folder onto Windows 10 installation media:
 
 ```sh

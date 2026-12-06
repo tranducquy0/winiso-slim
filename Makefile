@@ -6,7 +6,13 @@ LDFLAGS ?=
 UDFREAD_AVAILABLE := $(shell $(PKG_CONFIG) --exists libudfread 2>/dev/null && echo yes)
 ifeq ($(UDFREAD_AVAILABLE),yes)
 CFLAGS += -DHAVE_LIBUDFREAD $(shell $(PKG_CONFIG) --cflags libudfread)
+UDFREAD_LIBDIR := $(shell $(PKG_CONFIG) --variable=libdir libudfread)
+UDFREAD_STATIC_LIB := $(wildcard $(UDFREAD_LIBDIR)/libudfread.a)
+ifeq ($(UDFREAD_STATIC_LIB),)
 UDFREAD_LIBS := $(shell $(PKG_CONFIG) --libs libudfread)
+else
+UDFREAD_LIBS := $(UDFREAD_STATIC_LIB)
+endif
 endif
 
 PREFIX ?= /usr/local
