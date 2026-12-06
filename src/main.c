@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <ctype.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -346,6 +347,23 @@ static int read_line(const char *prompt, char *buffer, size_t size)
     if (!fgets(buffer, (int)size, stdin))
         return -1;
     buffer[strcspn(buffer, "\r\n")] = '\0';
+
+    /* TUI input is literal (there is no shell to remove path quotes). Accept
+     * pasted paths such as '/home/user/Windows ISO.iso' and trim outer space. */
+    char *start = buffer;
+    while (*start && isspace((unsigned char)*start))
+        start++;
+    char *end = start + strlen(start);
+    while (end > start && isspace((unsigned char)end[-1]))
+        end--;
+    *end = '\0';
+    if (end - start >= 2 && (*start == '\'' || *start == '"') && end[-1] == *start) {
+        start++;
+        end[-1] = '\0';
+        memmove(buffer, start, strlen(start) + 1);
+    } else if (start != buffer) {
+        memmove(buffer, start, strlen(start) + 1);
+    }
     return 0;
 }
 
