@@ -76,6 +76,19 @@ registry tweaks or its destructive Core profile.
 The profile needs `wimlib-imagex` with FUSE mount support and `hivexregedit`.
 On Debian or Ubuntu, install `wimtools libwin-hivex-perl fuse3 xorriso`.
 
+Stage a driver folder onto Windows 10 installation media:
+
+```sh
+./winiso-slim build-win10-drivers windows10.iso 1 windows10-drivers.iso ./drivers
+```
+
+The driver folder is copied recursively to the ISO root as `$WinPEDriver$`.
+Include each driver's complete INF package (INF, CAT, SYS, and any referenced
+files). Windows Setup scans this directory and stages discovered drivers for
+the installed OS. Drivers needed by WinPE before Setup can see the disk or
+network may still need a customized `boot.wim`; this tool does not service
+`boot.wim`.
+
 The TUI's **Remove things [CAREFUL]** action asks for **basic** or **advanced**.
 Basic runs the fixed Win10 AppX and privacy profile above. Advanced skips that
 profile and lets you edit one offline hive with arbitrary key/value operations:

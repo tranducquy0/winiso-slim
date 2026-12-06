@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "win10_profile.h"
+#include "bundle.h"
 
 static void usage(FILE *stream)
 {
@@ -19,6 +20,7 @@ static void usage(FILE *stream)
         "  winiso-slim list <input.iso>\n"
         "  winiso-slim build <input.iso> <image-index> <output.iso> [WIM-path ...]\n"
         "  winiso-slim build-win10 <input.iso> <image-index> <output.iso>\n"
+        "  winiso-slim build-win10-drivers <input.iso> <image-index> <output.iso> <driver-dir>\n"
         "  winiso-slim build-win10-advanced <input.iso> <image-index> <output.iso> <hive> <patch.reg>\n"
         "  winiso-slim tui\n\n"
         "Exports one Windows edition from sources/install.wim and writes a\n"
@@ -181,7 +183,8 @@ static int run_build(const char *iso, const char *index, const char *output,
 }
 
 static int run_build_win10(const char *iso, const char *index, const char *output, int basic_mode,
-                           const char *advanced_hive, const char *advanced_reg)
+                           const char *advanced_hive, const char *advanced_reg,
+                           const char *driver_dir)
 {
     struct stat input_stat, output_stat;
     if (strcmp(iso, output) == 0 ||
@@ -191,12 +194,13 @@ static int run_build_win10(const char *iso, const char *index, const char *outpu
         return 1;
     }
 
-    char temp[PATH_MAX], source_wim[PATH_MAX], source_esd[PATH_MAX], slimmed[PATH_MAX];
+    char temp[PATH_MAX], source_wim[PATH_MAX], source_esd[PATH_MAX], slimmed[PATH_MAX], stage[PATH_MAX];
     if (make_temp_dir(temp, sizeof(temp)) < 0)
         return 1;
     if (snprintf(source_wim, sizeof(source_wim), "%s/install.wim", temp) >= (int)sizeof(source_wim) ||
         snprintf(source_esd, sizeof(source_esd), "%s/install.esd", temp) >= (int)sizeof(source_esd) ||
-        snprintf(slimmed, sizeof(slimmed), "%s/install-slim.wim", temp) >= (int)sizeof(slimmed)) {
+        snprintf(slimmed, sizeof(slimmed), "%s/install-slim.wim", temp) >= (int)sizeof(slimmed) ||
+        snprintf(stage, sizeof(stage), "%s/oem-stage", temp) >= (int)sizeof(stage)) {
         fprintf(stderr, "winiso-slim: temporary path too long\n");
         remove_temp(temp, NULL);
         return 1;
@@ -220,23 +224,49 @@ static int run_build_win10(const char *iso, const char *index, const char *outpu
     char *export_image[] = {"wimlib-imagex", "export", (char *)source, (char *)index,
                             slimmed, "--compress=LZX", "--check", NULL};
     int result = run(export_image);
-    if (result == 0 && win10_profile_apply(slimmed, temp, basic_mode,
-                                           advanced_hive, advanced_reg) < 0)
+    if (result == 0 && (basic_mode || advanced_hive) &&
+        win10_profile_apply(slimmed, temp, basic_mode, advanced_hive, advanced_reg) < 0)
+        result = -1;
+    if (result == 0 && driver_dir && bundle_stage_drivers(driver_dir, stage) < 0)
         result = -1;
 
-    char *rebuild_wim[] = {"xorriso", "-indev", (char *)iso, "-outdev", (char *)output,
-                           "-map", slimmed, "/sources/install.wim",
-                           "-boot_image", "any", "replay", "-commit", NULL};
-    char *rebuild_esd[] = {"xorriso", "-indev", (char *)iso, "-outdev", (char *)output,
-                           "-rm", "/sources/install.esd",
-                           "-map", slimmed, "/sources/install.wim",
-                           "-boot_image", "any", "replay", "-commit", NULL};
+    char driver_stage[PATH_MAX];
+    if (driver_dir && snprintf(driver_stage, sizeof(driver_stage), "%s/$WinPEDriver$", stage) >= (int)sizeof(driver_stage)) {
+        fprintf(stderr, "winiso-slim: WinPE driver staging path too long\n");
+        result = -1;
+    }
+    char *rebuild[32];
+    size_t arg = 0;
+    rebuild[arg++] = "xorriso";
+    rebuild[arg++] = "-indev";
+    rebuild[arg++] = (char *)iso;
+    rebuild[arg++] = "-outdev";
+    rebuild[arg++] = (char *)output;
+    if (is_esd) {
+        rebuild[arg++] = "-rm";
+        rebuild[arg++] = "/sources/install.esd";
+    }
+    rebuild[arg++] = "-map";
+    rebuild[arg++] = slimmed;
+    rebuild[arg++] = "/sources/install.wim";
+    if (driver_dir) {
+        rebuild[arg++] = "-map";
+        rebuild[arg++] = driver_stage;
+        rebuild[arg++] = "/$WinPEDriver$";
+    }
+    rebuild[arg++] = "-boot_image";
+    rebuild[arg++] = "any";
+    rebuild[arg++] = "replay";
+    rebuild[arg++] = "-commit";
+    rebuild[arg] = NULL;
     if (result == 0)
-        result = run(is_esd ? rebuild_esd : rebuild_wim);
+        result = run(rebuild);
 
     (void)unlink(source_wim);
     (void)unlink(source_esd);
     (void)unlink(slimmed);
+    if (driver_dir)
+        (void)bundle_stage_cleanup(stage);
     (void)rmdir(temp);
     return result == 0 ? 0 : 1;
 }
@@ -453,7 +483,7 @@ static int tui(void)
 {
     int selected = 0;
     const char *items[] = {"List Windows editions", "Build ISO / remove WIM paths",
-                           "Remove things [CAREFUL]", "Quit"};
+                           "Remove things [CAREFUL]", "Add drivers / software", "Quit"};
     struct termios original, raw;
     int raw_enabled = isatty(STDIN_FILENO) && tcgetattr(STDIN_FILENO, &original) == 0;
     if (raw_enabled) {
@@ -466,7 +496,7 @@ static int tui(void)
 
     for (;;) {
         printf("\033[2J\033[Hwiniso-slim\n\nUse ↑/↓ or j/k, Enter to select, q to quit.\n\n");
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 5; i++)
             printf("%s %s\n", i == selected ? ">" : " ", items[i]);
         fflush(stdout);
         int key = getchar();
@@ -479,13 +509,13 @@ static int tui(void)
         if (key == 'q' || key == 'Q')
             selected = 2;
         else if (key == 'j' || key == 'J' || key == 'B')
-            selected = (selected + 1) % 4;
+            selected = (selected + 1) % 5;
         else if (key == 'k' || key == 'K' || key == 'A')
-            selected = (selected + 3) % 4;
+            selected = (selected + 4) % 5;
         else if (key == '\n' || key == '\r') {
             if (raw_enabled)
                 (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &original);
-            if (selected == 3)
+            if (selected == 4)
                 return 0;
             char iso[PATH_MAX], index[64], output[PATH_MAX];
             if (selected == 0) {
@@ -511,7 +541,7 @@ static int tui(void)
                 (void)run_build(iso, index, output, count, paths);
                 for (int i = 0; i < count; i++) free(paths[i]);
                 free(paths);
-            } else {
+            } else if (selected == 2) {
                 char mode[32];
                 if (read_line("Mode [basic/advanced]: ", mode, sizeof(mode)) < 0)
                     return 1;
@@ -529,7 +559,7 @@ static int tui(void)
                     read_line("Output ISO: ", output, sizeof(output)) < 0)
                     return 1;
                 if (basic_mode) {
-                    (void)run_build_win10(iso, index, output, 1, NULL, NULL);
+                    (void)run_build_win10(iso, index, output, 1, NULL, NULL, NULL);
                 } else {
                     char hive[32], patch[PATH_MAX];
                     if (collect_advanced_patch(hive, sizeof(hive), patch, sizeof(patch)) < 0) {
@@ -539,9 +569,18 @@ static int tui(void)
                             (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
                         continue;
                     }
-                    (void)run_build_win10(iso, index, output, 0, hive, patch);
+                    (void)run_build_win10(iso, index, output, 0, hive, patch, NULL);
                     (void)unlink(patch);
                 }
+            } else {
+                char drivers[PATH_MAX];
+                if (read_line("Input Windows ISO: ", iso, sizeof(iso)) < 0 ||
+                    read_line("Image index: ", index, sizeof(index)) < 0 ||
+                    read_line("Output ISO: ", output, sizeof(output)) < 0 ||
+                    read_line("Driver directory: ", drivers, sizeof(drivers)) < 0)
+                    return 1;
+                (void)run_build_win10(iso, index, output, 0, NULL, NULL,
+                                      drivers[0] ? drivers : NULL);
             }
             puts("\nPress Enter to return to menu.");
             (void)getchar();
@@ -558,9 +597,11 @@ int main(int argc, char **argv)
     if (argc >= 5 && strcmp(argv[1], "build") == 0)
         return run_build(argv[2], argv[3], argv[4], argc - 5, &argv[5]);
     if (argc == 5 && strcmp(argv[1], "build-win10") == 0)
-        return run_build_win10(argv[2], argv[3], argv[4], 1, NULL, NULL);
+        return run_build_win10(argv[2], argv[3], argv[4], 1, NULL, NULL, NULL);
     if (argc == 7 && strcmp(argv[1], "build-win10-advanced") == 0)
-        return run_build_win10(argv[2], argv[3], argv[4], 0, argv[5], argv[6]);
+        return run_build_win10(argv[2], argv[3], argv[4], 0, argv[5], argv[6], NULL);
+    if (argc == 6 && strcmp(argv[1], "build-win10-drivers") == 0)
+        return run_build_win10(argv[2], argv[3], argv[4], 0, NULL, NULL, argv[5]);
     if (argc == 2 && strcmp(argv[1], "tui") == 0)
         return tui();
     usage(argc == 1 ? stdout : stderr);
