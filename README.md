@@ -129,6 +129,9 @@ space for the extracted and exported WIMs.
 
 - `build`, `list`, and `build-win10` accept `sources/install.wim` or
   `sources/install.esd`; rebuilt images contain `sources/install.wim`.
+- Windows media whose payload exists only in the UDF filesystem are not
+  supported by xorriso's ISO9660-based extraction path. Such images may expose
+  only `README.TXT` in the tree xorriso can read.
 - `build-win10` accepts `install.wim` or `install.esd` and emits an `install.wim`
   containing the selected edition. Keep at least two WIMs' worth of free space
   under `$TMPDIR` while it builds.

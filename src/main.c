@@ -100,7 +100,11 @@ static int extract_install_image(const char *iso, const char *wim_path,
         return 0;
     }
     (void)unlink(esd_path);
-    fprintf(stderr, "winiso-slim: ISO must contain /sources/install.wim or /sources/install.esd\n");
+    fprintf(stderr,
+            "winiso-slim: install.wim/esd is not visible in xorriso's ISO9660 tree.\n"
+            "This ISO may store its Windows payload in a UDF-only tree (often the ISO9660 view\n"
+            "contains only README.TXT); xorriso cannot read that tree. Use media with an\n"
+            "ISO9660-visible payload or extract/rebuild the UDF image with UDF-aware tools.\n");
     return -1;
 }
 
