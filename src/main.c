@@ -21,6 +21,7 @@ static void usage(FILE *stream)
         "  winiso-slim build <input.iso> <image-index> <output.iso> [WIM-path ...]\n"
         "  winiso-slim build-win10 <input.iso> <image-index> <output.iso>\n"
         "  winiso-slim build-win10-drivers <input.iso> <image-index> <output.iso> <driver-dir>\n"
+        "  winiso-slim build-win10-bundle <input.iso> <image-index> <output.iso> [--drivers DIR] [--software DIR --install-list FILE]\n"
         "  winiso-slim build-win10-advanced <input.iso> <image-index> <output.iso> <hive> <patch.reg>\n"
         "  winiso-slim tui\n\n"
         "Exports one Windows edition from sources/install.wim and writes a\n"
@@ -184,7 +185,8 @@ static int run_build(const char *iso, const char *index, const char *output,
 
 static int run_build_win10(const char *iso, const char *index, const char *output, int basic_mode,
                            const char *advanced_hive, const char *advanced_reg,
-                           const char *driver_dir)
+                           const char *driver_dir, const char *software_dir,
+                           const char *install_list)
 {
     struct stat input_stat, output_stat;
     if (strcmp(iso, output) == 0 ||
@@ -229,10 +231,16 @@ static int run_build_win10(const char *iso, const char *index, const char *outpu
         result = -1;
     if (result == 0 && driver_dir && bundle_stage_drivers(driver_dir, stage) < 0)
         result = -1;
+    if (result == 0 && software_dir && bundle_stage_software(software_dir, install_list, stage) < 0)
+        result = -1;
 
-    char driver_stage[PATH_MAX];
+    char driver_stage[PATH_MAX], oem_stage[PATH_MAX];
     if (driver_dir && snprintf(driver_stage, sizeof(driver_stage), "%s/$WinPEDriver$", stage) >= (int)sizeof(driver_stage)) {
         fprintf(stderr, "winiso-slim: WinPE driver staging path too long\n");
+        result = -1;
+    }
+    if (software_dir && snprintf(oem_stage, sizeof(oem_stage), "%s/$OEM$", stage) >= (int)sizeof(oem_stage)) {
+        fprintf(stderr, "winiso-slim: OEM software staging path too long\n");
         result = -1;
     }
     char *rebuild[32];
@@ -254,6 +262,11 @@ static int run_build_win10(const char *iso, const char *index, const char *outpu
         rebuild[arg++] = driver_stage;
         rebuild[arg++] = "/$WinPEDriver$";
     }
+    if (software_dir) {
+        rebuild[arg++] = "-map";
+        rebuild[arg++] = oem_stage;
+        rebuild[arg++] = "/sources/$OEM$";
+    }
     rebuild[arg++] = "-boot_image";
     rebuild[arg++] = "any";
     rebuild[arg++] = "replay";
@@ -265,7 +278,7 @@ static int run_build_win10(const char *iso, const char *index, const char *outpu
     (void)unlink(source_wim);
     (void)unlink(source_esd);
     (void)unlink(slimmed);
-    if (driver_dir)
+    if (driver_dir || software_dir)
         (void)bundle_stage_cleanup(stage);
     (void)rmdir(temp);
     return result == 0 ? 0 : 1;
@@ -559,7 +572,7 @@ static int tui(void)
                     read_line("Output ISO: ", output, sizeof(output)) < 0)
                     return 1;
                 if (basic_mode) {
-                    (void)run_build_win10(iso, index, output, 1, NULL, NULL, NULL);
+                    (void)run_build_win10(iso, index, output, 1, NULL, NULL, NULL, NULL, NULL);
                 } else {
                     char hive[32], patch[PATH_MAX];
                     if (collect_advanced_patch(hive, sizeof(hive), patch, sizeof(patch)) < 0) {
@@ -569,18 +582,28 @@ static int tui(void)
                             (void)tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
                         continue;
                     }
-                    (void)run_build_win10(iso, index, output, 0, hive, patch, NULL);
+                    (void)run_build_win10(iso, index, output, 0, hive, patch, NULL, NULL, NULL);
                     (void)unlink(patch);
                 }
             } else {
-                char drivers[PATH_MAX];
+                char drivers[PATH_MAX], software[PATH_MAX], install_list[PATH_MAX];
                 if (read_line("Input Windows ISO: ", iso, sizeof(iso)) < 0 ||
                     read_line("Image index: ", index, sizeof(index)) < 0 ||
                     read_line("Output ISO: ", output, sizeof(output)) < 0 ||
-                    read_line("Driver directory: ", drivers, sizeof(drivers)) < 0)
+                    read_line("Driver directory (blank to skip): ", drivers, sizeof(drivers)) < 0 ||
+                    read_line("Software directory (blank to skip): ", software, sizeof(software)) < 0)
                     return 1;
-                (void)run_build_win10(iso, index, output, 0, NULL, NULL,
-                                      drivers[0] ? drivers : NULL);
+                if (software[0] && read_line("Installer list (filename<TAB>silent args): ",
+                                             install_list, sizeof(install_list)) < 0)
+                    return 1;
+                if (!drivers[0] && !software[0]) {
+                    fprintf(stderr, "winiso-slim: choose a driver or software directory\n");
+                } else {
+                    (void)run_build_win10(iso, index, output, 0, NULL, NULL,
+                                          drivers[0] ? drivers : NULL,
+                                          software[0] ? software : NULL,
+                                          software[0] ? install_list : NULL);
+                }
             }
             puts("\nPress Enter to return to menu.");
             (void)getchar();
@@ -597,11 +620,37 @@ int main(int argc, char **argv)
     if (argc >= 5 && strcmp(argv[1], "build") == 0)
         return run_build(argv[2], argv[3], argv[4], argc - 5, &argv[5]);
     if (argc == 5 && strcmp(argv[1], "build-win10") == 0)
-        return run_build_win10(argv[2], argv[3], argv[4], 1, NULL, NULL, NULL);
+        return run_build_win10(argv[2], argv[3], argv[4], 1, NULL, NULL, NULL, NULL, NULL);
     if (argc == 7 && strcmp(argv[1], "build-win10-advanced") == 0)
-        return run_build_win10(argv[2], argv[3], argv[4], 0, argv[5], argv[6], NULL);
+        return run_build_win10(argv[2], argv[3], argv[4], 0, argv[5], argv[6], NULL, NULL, NULL);
     if (argc == 6 && strcmp(argv[1], "build-win10-drivers") == 0)
-        return run_build_win10(argv[2], argv[3], argv[4], 0, NULL, NULL, argv[5]);
+        return run_build_win10(argv[2], argv[3], argv[4], 0, NULL, NULL, argv[5], NULL, NULL);
+    if (argc >= 5 && strcmp(argv[1], "build-win10-bundle") == 0) {
+        const char *drivers = NULL, *software = NULL, *list = NULL;
+        for (int i = 5; i < argc;) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "winiso-slim: option %s needs a value\n", argv[i]);
+                return 2;
+            }
+            if (strcmp(argv[i], "--drivers") == 0)
+                drivers = argv[i + 1];
+            else if (strcmp(argv[i], "--software") == 0)
+                software = argv[i + 1];
+            else if (strcmp(argv[i], "--install-list") == 0)
+                list = argv[i + 1];
+            else {
+                fprintf(stderr, "winiso-slim: unknown bundle option %s\n", argv[i]);
+                return 2;
+            }
+            i += 2;
+        }
+        if ((!drivers && !software) || (!!software != !!list)) {
+            fprintf(stderr, "winiso-slim: specify --drivers and/or both --software and --install-list\n");
+            return 2;
+        }
+        return run_build_win10(argv[2], argv[3], argv[4], 0, NULL, NULL,
+                               drivers, software, list);
+    }
     if (argc == 2 && strcmp(argv[1], "tui") == 0)
         return tui();
     usage(argc == 1 ? stdout : stderr);

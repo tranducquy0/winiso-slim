@@ -84,10 +84,26 @@ Stage a driver folder onto Windows 10 installation media:
 
 The driver folder is copied recursively to the ISO root as `$WinPEDriver$`.
 Include each driver's complete INF package (INF, CAT, SYS, and any referenced
-files). Windows Setup scans this directory and stages discovered drivers for
-the installed OS. Drivers needed by WinPE before Setup can see the disk or
+files). Windows Setup scans this directory and schedules discovered drivers
+for the installed OS. Drivers needed by WinPE before Setup can see the disk or
 network may still need a customized `boot.wim`; this tool does not service
-`boot.wim`.
+`boot.wim`. [Microsoft documents the distinction](https://learn.microsoft.com/en-us/troubleshoot/windows-client/setup-upgrade-and-drivers/limitations-dollar-sign-winpedriver-dollar-sign).
+
+Bundle software installers, optionally with drivers:
+
+```sh
+./winiso-slim build-win10-bundle windows10.iso 1 windows10-bundled.iso \
+  --drivers ./drivers \
+  --software ./installers \
+  --install-list ./installers.tsv
+```
+
+`installers.tsv` has one `relative-filename<TAB>silent-arguments` entry per
+line. `.msi` files run through `msiexec /qn /norestart`; `.exe` files require
+explicit silent arguments. Keep installer arguments free of command-shell
+operators. The installer files are copied under `C:\WinIsoBundle\Software`;
+Windows Setup copies a `SetupComplete.cmd` into Windows and runs it before the
+first logon. [SetupComplete runs as LocalSystem](https://learn.microsoft.com/en-us/windows-hardware/manufacture/desktop/add-a-custom-script-to-windows-setup?view=windows-10), so use trusted installers and test their silent install flags. Some OEM-key installs disable `SetupComplete`; those editions need an alternate setup hook.
 
 The TUI's **Remove things [CAREFUL]** action asks for **basic** or **advanced**.
 Basic runs the fixed Win10 AppX and privacy profile above. Advanced skips that
