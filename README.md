@@ -127,8 +127,8 @@ space for the extracted and exported WIMs.
 
 ## Current limits
 
-- Expects `sources/install.wim`; ISOs containing only `install.esd` are not
-  supported by the basic `build` command.
+- `build`, `list`, and `build-win10` accept `sources/install.wim` or
+  `sources/install.esd`; rebuilt images contain `sources/install.wim`.
 - `build-win10` accepts `install.wim` or `install.esd` and emits an `install.wim`
   containing the selected edition. Keep at least two WIMs' worth of free space
   under `$TMPDIR` while it builds.

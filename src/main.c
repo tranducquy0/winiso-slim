@@ -80,26 +80,53 @@ static void remove_temp(const char *dir, const char *wim)
         (void)rmdir(dir);
 }
 
+/* Extract either supported Windows install image. The returned path remains
+ * inside temp; callers remove it with their other temporary files. */
+static int extract_install_image(const char *iso, const char *wim_path,
+                                 const char *esd_path, const char **source)
+{
+    char *extract_wim[] = {"xorriso", "-osirrox", "on", "-indev", (char *)iso,
+                           "-extract", "/sources/install.wim", (char *)wim_path, NULL};
+    if (run(extract_wim) == 0) {
+        *source = wim_path;
+        return 0;
+    }
+    (void)unlink(wim_path);
+    char *extract_esd[] = {"xorriso", "-osirrox", "on", "-indev", (char *)iso,
+                           "-extract", "/sources/install.esd", (char *)esd_path, NULL};
+    if (run(extract_esd) == 0) {
+        *source = esd_path;
+        return 0;
+    }
+    (void)unlink(esd_path);
+    fprintf(stderr, "winiso-slim: ISO must contain /sources/install.wim or /sources/install.esd\n");
+    return -1;
+}
+
 static int run_list(const char *iso)
 {
     char temp[PATH_MAX];
     if (make_temp_dir(temp, sizeof(temp)) < 0)
         return 1;
 
-    char extracted[PATH_MAX];
+    char extracted[PATH_MAX], extracted_esd[PATH_MAX];
     if (snprintf(extracted, sizeof(extracted), "%s/install.wim", temp) >= (int)sizeof(extracted)) {
         remove_temp(temp, NULL);
         return 1;
     }
-
-    char *extract[] = {"xorriso", "-osirrox", "on", "-indev", (char *)iso,
-                       "-extract", "/sources/install.wim", extracted, NULL};
-    int result = run(extract);
+    if (snprintf(extracted_esd, sizeof(extracted_esd), "%s/install.esd", temp) >= (int)sizeof(extracted_esd)) {
+        remove_temp(temp, NULL);
+        fprintf(stderr, "winiso-slim: temporary path too long\n");
+        return 1;
+    }
+    const char *source = NULL;
+    int result = extract_install_image(iso, extracted, extracted_esd, &source);
     if (result == 0) {
-        char *info[] = {"wimlib-imagex", "info", extracted, NULL};
+        char *info[] = {"wimlib-imagex", "info", (char *)source, NULL};
         result = run(info);
     }
     remove_temp(temp, extracted);
+    (void)unlink(extracted_esd);
     return result == 0 ? 0 : 1;
 }
 
@@ -142,23 +169,22 @@ static int run_build(const char *iso, const char *index, const char *output,
     if (make_temp_dir(temp, sizeof(temp)) < 0)
         return 1;
 
-    char source[PATH_MAX], slimmed[PATH_MAX];
+    char source[PATH_MAX], source_esd[PATH_MAX], slimmed[PATH_MAX];
     if (snprintf(source, sizeof(source), "%s/install.wim", temp) >= (int)sizeof(source) ||
+        snprintf(source_esd, sizeof(source_esd), "%s/install.esd", temp) >= (int)sizeof(source_esd) ||
         snprintf(slimmed, sizeof(slimmed), "%s/install-slim.wim", temp) >= (int)sizeof(slimmed)) {
         remove_temp(temp, NULL);
         fprintf(stderr, "winiso-slim: temporary path too long\n");
         return 1;
     }
 
-    char *extract[] = {"xorriso", "-osirrox", "on", "-indev", (char *)iso,
-                       "-extract", "/sources/install.wim", source, NULL};
-    char *export_image[] = {"wimlib-imagex", "export", source, (char *)index,
+    const char *input_image = NULL;
+    int is_esd = 0;
+    int result = extract_install_image(iso, source, source_esd, &input_image);
+    if (result == 0)
+        is_esd = strcmp(input_image, source_esd) == 0;
+    char *export_image[] = {"wimlib-imagex", "export", (char *)input_image, (char *)index,
                             slimmed, "--compress=LZX", "--check", NULL};
-    char *rebuild[] = {"xorriso", "-indev", (char *)iso, "-outdev", (char *)output,
-                       "-map", slimmed, "/sources/install.wim",
-                       "-boot_image", "any", "replay", "-commit", NULL};
-
-    int result = run(extract);
     if (result == 0)
         result = run(export_image);
     for (int i = 0; result == 0 && i < path_count; i++) {
@@ -174,10 +200,34 @@ static int run_build(const char *iso, const char *index, const char *output,
         result = run(update);
         free(command);
     }
+    char *rebuild[20];
+    size_t arg = 0;
+    rebuild[arg++] = "xorriso";
+    rebuild[arg++] = "-indev";
+    rebuild[arg++] = (char *)iso;
+    rebuild[arg++] = "-outdev";
+    rebuild[arg++] = (char *)output;
+    rebuild[arg++] = "-overwrite";
+    rebuild[arg++] = "nondir";
+    rebuild[arg++] = "-mkdir";
+    rebuild[arg++] = "/sources";
+    if (is_esd) {
+        rebuild[arg++] = "-rm";
+        rebuild[arg++] = "/sources/install.esd";
+    }
+    rebuild[arg++] = "-map";
+    rebuild[arg++] = slimmed;
+    rebuild[arg++] = "/sources/install.wim";
+    rebuild[arg++] = "-boot_image";
+    rebuild[arg++] = "any";
+    rebuild[arg++] = "replay";
+    rebuild[arg++] = "-commit";
+    rebuild[arg] = NULL;
     if (result == 0)
         result = run(rebuild);
 
     remove_temp(temp, source);
+    (void)unlink(source_esd);
     (void)unlink(slimmed);
     (void)rmdir(temp);
     return result == 0 ? 0 : 1;
@@ -250,6 +300,11 @@ static int run_build_win10(const char *iso, const char *index, const char *outpu
     rebuild[arg++] = (char *)iso;
     rebuild[arg++] = "-outdev";
     rebuild[arg++] = (char *)output;
+    /* Install.wim may be absent (ESD source) or present (WIM source). */
+    rebuild[arg++] = "-overwrite";
+    rebuild[arg++] = "nondir";
+    rebuild[arg++] = "-mkdir";
+    rebuild[arg++] = "/sources";
     if (is_esd) {
         rebuild[arg++] = "-rm";
         rebuild[arg++] = "/sources/install.esd";
