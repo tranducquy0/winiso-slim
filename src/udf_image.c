@@ -17,6 +17,16 @@ int udf_image_available(void)
     return 1;
 }
 
+int udf_image_probe(const char *image)
+{
+    udfread *udf = udfread_init();
+    if (!udf)
+        return -1;
+    int result = udfread_open(udf, image) == 0 ? 1 : 0;
+    udfread_close(udf);
+    return result;
+}
+
 static int copy_file(udfread *udf, const char *source_path, const char *destination)
 {
     UDFFILE *source = udfread_file_open(udf, source_path);
@@ -62,6 +72,8 @@ static int copy_file(udfread *udf, const char *source_path, const char *destinat
         saved_errno = errno;
     }
     udfread_file_close(source);
+    if (result < 0)
+        (void)unlink(destination);
     errno = saved_errno;
     return result;
 }
@@ -147,6 +159,12 @@ int udf_image_extract_tree(const char *image, const char *destination)
 
 int udf_image_available(void)
 {
+    return 0;
+}
+
+int udf_image_probe(const char *image)
+{
+    (void)image;
     return 0;
 }
 

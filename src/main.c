@@ -105,9 +105,51 @@ static int extract_install_image(const char *iso, const char *wim_path,
     fprintf(stderr,
             "winiso-slim: install.wim/esd is not visible in xorriso's ISO9660 tree.\n"
             "This ISO may store its Windows payload in a UDF-only tree (often the ISO9660 view\n"
-            "contains only README.TXT); xorriso cannot read that tree. Use media with an\n"
-            "ISO9660-visible payload or install libudfread-dev and genisoimage for UDF support.\n");
+            "contains only README.TXT); xorriso cannot read that tree. Enable libudfread\n"
+            "support and mkisofs to process UDF-only Windows media.\n");
     return -1;
+}
+
+/* Return 1 if extracted from UDF, 0 if this is not a readable UDF image,
+ * -1 on extraction errors, and -2 if UDF has no install WIM/ESD. */
+static int extract_udf_install_image(const char *iso, const char *wim_path,
+                                     const char *esd_path, const char **source)
+{
+    *source = NULL;
+    if (!udf_image_available())
+        return 0;
+    int probe = udf_image_probe(iso);
+    if (probe == 0)
+        return 0;
+    if (probe < 0) {
+        errno = ENOMEM;
+        perror("winiso-slim: cannot initialize UDF reader");
+        return -1;
+    }
+
+    const char *iso_paths[] = {"/sources/install.wim", "/sources/install.esd"};
+    const char *disk_paths[] = {wim_path, esd_path};
+    for (size_t i = 0; i < 2; i++) {
+        if (udf_image_extract_file(iso, iso_paths[i], disk_paths[i]) == 0) {
+            *source = disk_paths[i];
+            return 1;
+        }
+        if (errno == ENOENT)
+            continue;
+        if (errno == ENOSPC) {
+            fprintf(stderr,
+                    "winiso-slim: not enough free space under TMPDIR for UDF extraction.\n"
+                    "This ISO's install.wim is about 3.9 GB; a full build also stages the\n"
+                    "entire UDF tree. Set TMPDIR to a disk-backed directory with enough space.\n");
+        } else {
+            perror("winiso-slim: cannot extract Windows image from UDF");
+        }
+        fprintf(stderr,
+                "UDF builds also stage a full copy of the ISO filesystem under TMPDIR.\n");
+        return -1;
+    }
+    fprintf(stderr, "winiso-slim: UDF tree has no /sources/install.wim or install.esd\n");
+    return -2;
 }
 
 static int run_list(const char *iso)
@@ -127,17 +169,14 @@ static int run_list(const char *iso)
         return 1;
     }
     const char *source = NULL;
-    int result = -1;
-    if (udf_image_available()) {
-        if (udf_image_extract_file(iso, "/sources/install.wim", extracted) == 0)
-            source = extracted;
-        else if (udf_image_extract_file(iso, "/sources/install.esd", extracted_esd) == 0)
-            source = extracted_esd;
-    }
-    if (!source)
+    int udf_result = extract_udf_install_image(iso, extracted, extracted_esd, &source);
+    int result;
+    if (udf_result == 0)
         result = extract_install_image(iso, extracted, extracted_esd, &source);
-    else
+    else if (udf_result > 0)
         result = 0;
+    else
+        result = -1;
     if (result == 0) {
         char *info[] = {"wimlib-imagex", "info", (char *)source, NULL};
         result = run(info);
@@ -334,20 +373,16 @@ static int run_build(const char *iso, const char *index, const char *output,
 
     const char *input_image = NULL;
     int is_esd = 0, is_udf = 0;
-    int result = -1;
-    if (udf_image_available()) {
-        if (udf_image_extract_file(iso, "/sources/install.wim", source) == 0) {
-            input_image = source;
-        } else if (udf_image_extract_file(iso, "/sources/install.esd", source_esd) == 0) {
-            input_image = source_esd;
-            is_esd = 1;
-        }
-        is_udf = input_image != NULL;
-    }
-    if (!input_image)
+    int udf_result = extract_udf_install_image(iso, source, source_esd, &input_image);
+    int result;
+    if (udf_result == 0)
         result = extract_install_image(iso, source, source_esd, &input_image);
-    else
+    else if (udf_result > 0) {
+        is_udf = 1;
         result = 0;
+    } else {
+        result = -1;
+    }
     if (result == 0)
         is_esd = is_esd || strcmp(input_image, source_esd) == 0;
     char *export_image[] = {"wimlib-imagex", "export", (char *)input_image, (char *)index,
@@ -429,16 +464,11 @@ static int run_build_win10(const char *iso, const char *index, const char *outpu
 
     const char *source = NULL;
     int is_esd = 0, is_udf = 0;
-    if (udf_image_available()) {
-        if (udf_image_extract_file(iso, "/sources/install.wim", source_wim) == 0) {
-            source = source_wim;
-        } else if (udf_image_extract_file(iso, "/sources/install.esd", source_esd) == 0) {
-            source = source_esd;
-            is_esd = 1;
-        }
-        is_udf = source != NULL;
-    }
-    if (!source) {
+    int udf_result = extract_udf_install_image(iso, source_wim, source_esd, &source);
+    if (udf_result > 0) {
+        is_udf = 1;
+        is_esd = strcmp(source, source_esd) == 0;
+    } else if (udf_result == 0) {
         char *extract_wim[] = {"xorriso", "-osirrox", "on", "-indev", (char *)iso,
                                "-extract", "/sources/install.wim", source_wim, NULL};
         char *extract_esd[] = {"xorriso", "-osirrox", "on", "-indev", (char *)iso,
@@ -452,6 +482,15 @@ static int run_build_win10(const char *iso, const char *index, const char *outpu
                 is_esd = 1;
             }
         }
+    }
+    if (udf_result < 0) {
+        (void)unlink(source_wim);
+        (void)unlink(source_esd);
+        (void)unlink(slimmed);
+        if (driver_dir || software_dir)
+            (void)bundle_stage_cleanup(stage);
+        (void)rmdir(temp);
+        return 1;
     }
     if (!source) {
         fprintf(stderr, "winiso-slim: install.wim/esd was not found in the ISO\n");

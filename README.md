@@ -148,7 +148,12 @@ The source ISO is read-only from this tool's perspective. The output path
 should not be the same as the input path. Temporary WIM files are written under
 `$TMPDIR` (or `/tmp`) and removed after each run. UDF builds also stage a full
 copy of the source filesystem there. Ensure enough free space for that tree and
-the extracted/exported WIMs.
+the extracted/exported WIMs. If `/tmp` is a small tmpfs, use a disk-backed path:
+
+```sh
+mkdir -p /path/on/disk/winiso-tmp
+TMPDIR=/path/on/disk/winiso-tmp ./winiso-slim tui
+```
 
 ## Current limits
 
